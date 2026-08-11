@@ -1,0 +1,7 @@
+.env
+*.token
+venv/
+__pycache__/
+dashboard.html
+site/
+.DS_Store

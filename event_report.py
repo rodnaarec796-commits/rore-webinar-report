@@ -1,0 +1,620 @@
+#!/usr/bin/env python3
+"""
+Отчёт по вебинарам воронки «Медиаландшафт» (RoRe Group).
+
+Считает по каждому ивенту (поле «Ивенты внутр», id 1190583):
+  регистрации всего, сотрудников, участников, не участников,
+  конверсии, разбивку по источнику лида (id 1202377),
+  недельную динамику до даты вебинара включительно,
+  план от факта предыдущего вебинара +30% и выполнение плана.
+
+    export AMO_SUBDOMAIN=roregroup
+    export AMO_TOKEN=<долгосрочный токен>
+    python3 event_report.py
+
+Первый запуск создаст events.json — впишите туда дату вебинара.
+Посетители сайта подтянутся из Метрики, если задать METRIKA_*.
+"""
+
+import json
+import os
+import re
+import sys
+import time
+from collections import defaultdict
+from datetime import datetime, timedelta, timezone
+
+import requests
+
+# ── Конфигурация amoCRM ───────────────────────────────────────────────
+PIPELINE_ID = 9658186              # Медиаландшафт
+
+STAGES = {
+    81155050: ("РЕГИСТРАЦИЯ", "pending"),   # ивент ещё не прошёл
+    77043290: ("СОТРУДНИК",   "staff"),
+    142:      ("УЧАСТИЕ",     "attended"),
+    143:      ("НЕ УЧАСТИЕ",  "no_show"),
+}
+
+EVENT_FIELD_ID = 1190583           # Ивенты внутр
+SOURCE_FIELD_ID = 1202377          # Источник лида
+STAFF_TAG = "сотрудник"            # тег сотрудника внутри УЧАСТИЕ / НЕ УЧАСТИЕ
+
+# Поле типа «Дата» в сделке, куда робот проставляет дату вебинара.
+# Если поле пустое у всех сделок ивента — дата берётся из events.json.
+# Если у сделок одного ивента даты разойдутся, берётся самая частая.
+DATE_FIELD_ID = 1205191            # Дата ивента
+
+# Как называется серия в заголовке отчёта. Ключ — префикс кода ивента.
+SERIES_NAMES = {
+    "ml": "Изменение медиаландшафта",
+    "e-comm": "E-comm",
+    "conf": "Конференция",
+}
+
+# Порядок вывода источников; всё, чего нет в списке, уходит в конец.
+SOURCE_ORDER = [
+    "Email-рассылка", "PR-партнеры", "Платные PR-публикации",
+    "Органический трафик", "Поисковая реклама", "Таргетированная реклама",
+    "Платное продвижение в социальных сетях",
+    "Социальные сети и мессенджеры", "Telegram-бот", "SMS-рассылка",
+    "Сайты", "Вебинары", "Офлайн-мероприятия", "Спикеры", "Сотрудники",
+]
+
+PLAN_GROWTH = 1.30                 # план = факт прошлого вебинара + 30%
+
+# Серия вебинара. План считается внутри своей серии: ML от предыдущего ML,
+# E-comm от предыдущего E-comm — у них разные аудитории и масштаб.
+# Серия берётся из кода ивента: ml0626 -> ml, e-comm0426 -> e-comm.
+# Если код не подходит под шаблон, серию можно задать явно в events.json
+# полем «серия».
+SERIES_PATTERN = re.compile(r"^([a-zA-Zа-яА-Я\-]+)")
+
+# Яндекс.Метрика — необязательно. Токен один на все счётчики (привязан
+# к аккаунту), а счётчик можно задать индивидуально по каждому ивенту
+# в events.json (поле «счётчик_метрики»). METRIKA_COUNTER — значение
+# по умолчанию для тех ивентов, где счётчик не указан.
+METRIKA_COUNTER = os.environ.get("METRIKA_COUNTER", "")
+METRIKA_TOKEN = os.environ.get("METRIKA_TOKEN", "")
+
+EVENTS_PATH = "events.json"
+OUT_PATH = "dashboard.html"
+RATE_DELAY = 0.18
+# ──────────────────────────────────────────────────────────────────────
+
+SUBDOMAIN = os.environ.get("AMO_SUBDOMAIN", "")
+TOKEN = os.environ.get("AMO_TOKEN", "")
+BASE = f"https://{SUBDOMAIN}.amocrm.ru/api/v4"
+HEADERS = {"Authorization": f"Bearer {TOKEN}"}
+
+
+def pct(part, whole):
+    return round(100 * part / whole, 1) if whole else None
+
+
+def api_get(path, params=None, retries=4):
+    for attempt in range(retries):
+        r = requests.get(f"{BASE}/{path}", headers=HEADERS,
+                         params=params, timeout=60)
+        time.sleep(RATE_DELAY)
+        if r.status_code == 204:
+            return None
+        if r.status_code == 200:
+            return r.json()
+        if r.status_code == 401:
+            sys.exit("401: токен не подошёл. Проверьте AMO_TOKEN.")
+        if r.status_code in (429, 500, 502, 503, 504):
+            time.sleep(2 ** attempt)
+            continue
+        r.raise_for_status()
+    raise RuntimeError(f"не удалось получить {path}")
+
+
+def paginate(path, params=None, key=None, limit=250):
+    params = dict(params or {})
+    params["limit"] = limit
+    page = 1
+    while True:
+        params["page"] = page
+        data = api_get(path, params)
+        if not data:
+            return
+        items = data.get("_embedded", {}).get(key or path, [])
+        if not items:
+            return
+        yield from items
+        if "next" not in data.get("_links", {}):
+            return
+        page += 1
+
+
+def field_map(lead):
+    """{id поля: [значения]} — по id, а не по имени: имена переименовывают."""
+    out = {}
+    for cf in (lead.get("custom_fields_values") or []):
+        out[cf.get("field_id")] = [v.get("value")
+                                   for v in (cf.get("values") or [])]
+    return out
+
+
+def lead_tags(lead):
+    return {(t.get("name") or "").strip().lower()
+            for t in lead.get("_embedded", {}).get("tags", [])}
+
+
+def parse_date_value(raw):
+    """Дата из поля amoCRM. Обычно unix-таймстамп, но бывает и строка."""
+    if raw in (None, "", 0):
+        return None
+    # unix-таймстамп (число или строка из цифр)
+    try:
+        ts = int(raw)
+        if ts > 10_000_000:  # отсекаем случайные мелкие числа
+            return datetime.fromtimestamp(ts, tz=timezone.utc).date().isoformat()
+    except (ValueError, TypeError, OSError, OverflowError):
+        pass
+    # строковые варианты: 2026-06-16, 16.06.2026, 16/06/2026
+    text = str(raw).strip()[:10]
+    for fmt in ("%Y-%m-%d", "%d.%m.%Y", "%d/%m/%Y", "%Y/%m/%d"):
+        try:
+            return datetime.strptime(text, fmt).date().isoformat()
+        except ValueError:
+            continue
+    return None
+
+
+def week_monday(dt):
+    return (dt - timedelta(days=dt.weekday())).date().isoformat()
+
+
+def week_label(iso_monday):
+    a = datetime.fromisoformat(iso_monday)
+    b = a + timedelta(days=6)
+    return f"{a.strftime('%d.%m')}–{b.strftime('%d.%m.%Y')}"
+
+
+def load_meta():
+    if os.path.exists(EVENTS_PATH):
+        with open(EVENTS_PATH, encoding="utf-8") as f:
+            return json.load(f)
+    return {}
+
+
+def save_meta(meta, codes):
+    """Заготовка для новых ивентов.
+
+    В штатном режиме заполнять её не нужно: дата приходит из amoCRM,
+    название собирается из серии и даты, счётчик берётся из METRIKA_COUNTER.
+    Поля ниже нужны только для исключений — старых ивентов без даты в CRM,
+    другого счётчика или ручной корректировки факта.
+    """
+    changed = False
+    for code in codes:
+        if code not in meta:
+            meta[code] = {
+                "дата_вебинара": "",       # заполнять, только если нет в amoCRM
+                "счётчик_метрики": "",     # пусто = METRIKA_COUNTER
+            }
+            changed = True
+    if changed:
+        with open(EVENTS_PATH, "w", encoding="utf-8") as f:
+            json.dump(meta, f, ensure_ascii=False, indent=2)
+        print(f"  {EVENTS_PATH}: добавлены новые ивенты")
+    return meta
+
+
+def fetch_metrika(date_from, date_to, counter=None):
+    """Все визиты сайта за период, без фильтров, с разбивкой по неделям.
+
+    counter — номер счётчика для этого ивента. Счётчик сайта могли
+    пересоздать, тогда у старых и новых вебинаров он разный.
+    """
+    counter = counter or METRIKA_COUNTER
+    if not (counter and METRIKA_TOKEN):
+        return None
+    try:
+        r = requests.get(
+            "https://api-metrika.yandex.net/stat/v1/data",
+            headers={"Authorization": f"OAuth {METRIKA_TOKEN}"},
+            params={
+                "ids": counter,
+                "metrics": "ym:s:visits",
+                "dimensions": "ym:s:date",
+                "date1": date_from,
+                "date2": date_to,
+                "limit": 1000,
+            }, timeout=30)
+        if r.status_code != 200:
+            print(f"  Метрика (счётчик {counter}) вернула {r.status_code} "
+                  f"— беру посетителей из events.json")
+            return None
+        data = r.json()
+        by_week = defaultdict(int)
+        for row in data.get("data", []):
+            day = row["dimensions"][0]["name"]
+            by_week[week_monday(datetime.fromisoformat(day))] += row["metrics"][0]
+        return {
+            "total": int(data.get("totals", [0])[0]),
+            "by_week": {k: int(v) for k, v in by_week.items()},
+        }
+    except Exception as exc:
+        print(f"  Метрика недоступна ({exc}) — беру из events.json")
+        return None
+
+
+def collect():
+    print(f"Загружаю сделки воронки {PIPELINE_ID}...")
+    events = defaultdict(list)
+    total = no_event = 0
+
+    for lead in paginate("leads",
+                         {"filter[pipeline_id]": PIPELINE_ID, "with": "tags"},
+                         key="leads"):
+        total += 1
+        fields = field_map(lead)
+
+        codes = fields.get(EVENT_FIELD_ID) or []
+        code = str(codes[0]).strip() if codes and codes[0] else None
+        if not code:
+            no_event += 1
+            continue
+
+        srcs = fields.get(SOURCE_FIELD_ID) or []
+        source = str(srcs[0]).strip() if srcs and srcs[0] else "Не указан"
+
+        stage_name, role = STAGES.get(
+            lead.get("status_id"), (f"этап {lead.get('status_id')}", "other"))
+
+        created = datetime.fromtimestamp(
+            lead.get("created_at") or 0, tz=timezone.utc)
+
+        # Дата вебинара из поля сделки (если заполнено)
+        webinar_date = None
+        if DATE_FIELD_ID:
+            webinar_date = parse_date_value(
+                (fields.get(DATE_FIELD_ID) or [None])[0])
+
+        events[code].append({
+            "role": role,
+            "stage": stage_name,
+            "source": source,
+            "staff": role == "staff" or STAFF_TAG in lead_tags(lead),
+            "week": week_monday(created),
+            "created": created.date().isoformat(),
+            "webinar_date": webinar_date,
+        })
+
+        if total % 1000 == 0:
+            print(f"  обработано {total}")
+
+    print(f"  сделок: {total}, без поля ивента: {no_event}, "
+          f"ивентов: {len(events)}")
+    return events
+
+
+def series_of(code, meta_entry):
+    """Серия вебинара: явная из events.json или префикс кода."""
+    explicit = (meta_entry or {}).get("серия")
+    if explicit:
+        return str(explicit).strip().lower()
+    m = SERIES_PATTERN.match(code)
+    return m.group(1).lower() if m else code.lower()
+
+
+def resolve_date(leads, meta_entry):
+    """Дата вебинара: из поля сделок, иначе из events.json.
+
+    Берём самую частую дату среди сделок ивента — одна опечатка
+    в карточке не должна сдвигать весь отчёт.
+    """
+    dates = [l["webinar_date"] for l in leads if l.get("webinar_date")]
+    fallback = (meta_entry or {}).get("дата_вебинара") or ""
+    if not dates:
+        return fallback, ("поле «Дата ивента» не заполнено, дата из events.json"
+                          if fallback else None)
+
+    counts = defaultdict(int)
+    for d in dates:
+        counts[d] += 1
+    best = max(counts, key=lambda d: (counts[d], d))
+
+    notes = []
+    empty = len(leads) - len(dates)
+    if empty:
+        notes.append(f"у {empty} сделок дата не проставлена")
+    odd = len(dates) - counts[best]
+    if odd:
+        others = ", ".join(sorted(d for d in counts if d != best)[:3])
+        notes.append(f"{odd} сделок с другой датой ({others})")
+    return best, ("; ".join(notes) if notes else None)
+
+
+def build_name(series, event_date, meta_entry, code):
+    """Заголовок: «Изменение медиаландшафта, 16.06.2026»."""
+    explicit = (meta_entry or {}).get("название")
+    if explicit and explicit != code:
+        return explicit
+    base = SERIES_NAMES.get(series, code)
+    if event_date:
+        return f"{base}, {'.'.join(reversed(event_date.split('-')))}"
+    return base
+
+
+def build(events, meta):
+    # Даты берём из сделок (или из events.json), затем строим хронологию.
+    dates = {}
+    date_notes = {}
+    for code, leads in events.items():
+        d, note = resolve_date(leads, meta.get(code))
+        dates[code] = d
+        if note:
+            date_notes[code] = note
+            print(f"  {code}: {note}")
+
+    # Хронология общая, но план тянется внутри своей серии:
+    # предыдущий ML для ML, предыдущий E-comm для E-comm.
+    # Ивенты без даты уезжают в конец и плана не получают.
+    order = sorted(((dates[c], c) for c in events),
+                   key=lambda x: (x[0] == "", x[0]))
+    report = {}
+    prev_by_series = {}
+
+    for event_date, code in order:
+        leads = events[code]
+        m = meta.get(code, {})
+        series = series_of(code, m)
+
+        total_regs = len(leads)
+        staff = sum(1 for l in leads if l["staff"])
+        pending = sum(1 for l in leads if l["role"] == "pending")
+        ext_regs = total_regs - staff
+        ext_attended = sum(1 for l in leads
+                           if l["role"] == "attended" and not l["staff"])
+        ext_no_show = sum(1 for l in leads
+                          if l["role"] == "no_show" and not l["staff"])
+        attended_all = sum(1 for l in leads if l["role"] == "attended")
+        no_show_all = sum(1 for l in leads if l["role"] == "no_show")
+
+        # Недели: только до даты вебинара включительно
+        weeks = defaultdict(lambda: defaultdict(int))
+        late = 0
+        for l in leads:
+            if event_date and l["created"] > event_date:
+                late += 1
+                continue
+            w = weeks[l["week"]]
+            w["total"] += 1
+            if l["staff"]:
+                w["staff"] += 1
+            if l["role"] == "attended":
+                w["attended"] += 1
+            elif l["role"] == "no_show":
+                w["no_show"] += 1
+
+        visits = None
+        if event_date and weeks:
+            visits = fetch_metrika(min(weeks), event_date,
+                                   m.get("счётчик_метрики"))
+
+        week_rows = [{
+            "week": week_label(wk),
+            "total": weeks[wk]["total"],
+            "staff": weeks[wk]["staff"],
+            "attended": weeks[wk]["attended"],
+            "no_show": weeks[wk]["no_show"],
+            "visits": (visits or {}).get("by_week", {}).get(wk),
+        } for wk in sorted(weeks)]
+
+        # Источники — по внешним регистрациям
+        src = defaultdict(int)
+        for l in leads:
+            if not l["staff"]:
+                src[l["source"]] += 1
+        names = [s for s in SOURCE_ORDER if src.get(s)]
+        names += sorted(s for s in src if s not in SOURCE_ORDER)
+        sources = [{"name": s, "count": src[s], "pct": pct(src[s], ext_regs)}
+                   for s in names]
+
+        # План: ручной приоритетнее, иначе от прошлого вебинара своей серии
+        plan_reg = m.get("план_регистраций") or 0
+        plan_att = m.get("план_участников") or 0
+        prev = prev_by_series.get(series)
+        if plan_reg or plan_att:
+            plan_note = "задан вручную"
+        elif prev:
+            plan_reg = round(prev["regs"] * PLAN_GROWTH)
+            plan_att = round(prev["attended"] * PLAN_GROWTH)
+            fix = " (факт скорректирован вручную)" if prev.get("corrected") else ""
+            plan_note = (f"факт «{prev['name']}» — {prev['regs']} рег. / "
+                         f"{prev['attended']} уч.{fix} — плюс "
+                         f"{int((PLAN_GROWTH - 1) * 100)}%")
+        else:
+            plan_note = (f"первый вебинар серии «{series}» в данных — "
+                         f"не от чего считать")
+
+        site = (visits or {}).get("total") or m.get("посетители_сайта") or 0
+
+        report[code] = {
+            "code": code,
+            "name": build_name(series, event_date, m, code),
+            "date": event_date,
+            "date_note": date_notes.get(code),
+            "total_regs": total_regs,
+            "staff": staff,
+            "ext_regs": ext_regs,
+            "ext_attended": ext_attended,
+            "ext_no_show": ext_no_show,
+            "attended_all": attended_all,
+            "no_show_all": no_show_all,
+            "pending": pending,
+            "late": late,
+            "site_visitors": site,
+            "pct_staff": pct(staff, total_regs),
+            "pct_attended": pct(ext_attended, ext_regs),
+            "pct_no_show": pct(ext_no_show, ext_regs),
+            "pct_site_to_reg": pct(ext_regs, site),
+            "plan_reg": plan_reg,
+            "plan_att": plan_att,
+            "plan_note": plan_note,
+            "pct_plan_reg": pct(ext_regs, plan_reg),
+            "pct_plan_att": pct(ext_attended, plan_att),
+            "weeks": week_rows,
+            "sources": sources,
+        }
+
+        report[code]["series"] = series
+
+        # База для плана следующего вебинара ЭТОЙ ЖЕ серии.
+        # Если в старых ивентах разметка в amoCRM была неполной, факт можно
+        # поправить в events.json полями «факт_регистраций» / «факт_участников».
+        # На отображаемые цифры это не влияет — только на план следующего.
+        base_regs = m.get("факт_регистраций") or (ext_attended + ext_no_show)
+        base_att = m.get("факт_участников") or ext_attended
+        corrected = bool(m.get("факт_регистраций") or m.get("факт_участников"))
+        report[code]["fact_corrected"] = corrected
+
+        prev_by_series[series] = {"name": report[code]["name"],
+                                  "regs": base_regs,
+                                  "attended": base_att,
+                                  "corrected": corrected}
+
+    return report
+
+
+TEMPLATE = """<!DOCTYPE html>
+<html lang="ru"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Отчёт по вебинарам</title>
+<style>
+:root{--bg:#eef1f6;--card:#fff;--ink:#1b2233;--muted:#7b8598;--line:#dde3ec;
+--blue:#2a78d6;--soft:#f5f7fb}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);
+font:15px/1.5 -apple-system,"Segoe UI",Roboto,Helvetica,Arial,sans-serif}
+.wrap{max-width:1200px;margin:0 auto;padding:26px 20px 60px}
+select{appearance:none;background:var(--card);border:1px solid var(--line);
+border-radius:8px;padding:10px 32px 10px 13px;font:inherit;min-width:260px;
+cursor:pointer;margin-bottom:20px}
+select:focus-visible{outline:2px solid var(--blue);outline-offset:2px}
+.eyebrow{font:600 11px/1 ui-monospace,Menlo,monospace;letter-spacing:.14em;
+text-transform:uppercase;color:var(--muted);margin-bottom:8px}
+h1{font-size:27px;margin:0 0 20px;letter-spacing:-.02em}
+h2{font-size:17px;margin:30px 0 12px}
+h2 span{font:400 12px ui-monospace,Menlo,monospace;color:var(--muted);margin-left:8px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:20px 22px}
+.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(155px,1fr));gap:12px}
+.kpi{background:var(--soft);border-radius:9px;padding:13px 15px}
+.kpi b{display:block;font-size:25px;font-weight:700;letter-spacing:-.02em;
+font-variant-numeric:tabular-nums}
+.kpi em{font-style:normal;font-size:12px;color:var(--blue);font-weight:600;display:block}
+.kpi span{font-size:12px;color:var(--muted);display:block;margin-top:2px}
+table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}
+th{text-align:right;font:600 10px/1.3 ui-monospace,Menlo,monospace;letter-spacing:.06em;
+text-transform:uppercase;color:var(--muted);padding:0 8px 9px 0;
+border-bottom:1px solid var(--line);vertical-align:bottom}
+th:first-child,td:first-child{text-align:left}
+td{padding:9px 8px 9px 0;border-bottom:1px solid var(--line);text-align:right;font-size:14px}
+tbody tr:last-child td{border-bottom:0}
+tfoot td{font-weight:700;border-top:2px solid var(--line);border-bottom:0}
+.track{background:var(--soft);border-radius:4px;height:7px;overflow:hidden;min-width:70px}
+.track i{display:block;height:100%;background:var(--blue);border-radius:4px}
+.note{background:#f7f9fc;border:1px solid var(--line);border-radius:9px;
+padding:11px 15px;font-size:13.5px;color:var(--muted);margin-top:14px}
+.warn{background:#fff6e6;border-color:#f3dcae;color:#7a5410}
+.built{margin-top:34px;font-size:12px;color:var(--muted)}
+</style></head><body><div class="wrap">
+<select id="ev"></select>
+<div class="eyebrow" id="eyebrow"></div><h1 id="title"></h1>
+<div class="card"><div class="kpis" id="kpis"></div><div id="notes"></div></div>
+<h2>Источники регистраций <span>без сотрудников</span></h2>
+<div class="card" id="src"></div>
+<h2>По неделям <span>до даты вебинара включительно</span></h2>
+<div class="card" id="weeks"></div>
+<div class="built" id="built"></div></div>
+<script>
+const DATA=__DATA__;
+const $=i=>document.getElementById(i);
+const n=v=>v==null?"—":v.toLocaleString("ru-RU");
+const p=v=>v==null?"—":String(v).replace(".",",")+"%";
+
+function init(){
+  const codes=Object.keys(DATA).sort((a,b)=>(DATA[b].date||"").localeCompare(DATA[a].date||""));
+  $("ev").innerHTML=codes.map(c=>`<option value="${c}">${DATA[c].name} · ${c}</option>`).join("");
+  $("ev").addEventListener("change",render);
+  $("built").textContent="Обновлено __BUILT__";
+  render();
+}
+
+function render(){
+  const d=DATA[$("ev").value];
+  $("eyebrow").textContent=(d.date?`Вебинар ${d.date.split("-").reverse().join(".")} · `:"")+`код ${d.code}`;
+  $("title").textContent=d.name;
+
+  $("kpis").innerHTML=[
+    ["Посетители сайта",n(d.site_visitors),d.pct_site_to_reg!=null?p(d.pct_site_to_reg)+" в регистрацию":""],
+    ["Регистраций всего",n(d.total_regs),""],
+    ["Сотрудники",n(d.staff),p(d.pct_staff)+" от всех"],
+    ["Регистрации внешние",n(d.ext_regs),d.plan_reg?p(d.pct_plan_reg)+" от плана "+n(d.plan_reg):""],
+    ["Участники",n(d.ext_attended),p(d.pct_attended)+" от регистраций"],
+    ["Не участники",n(d.ext_no_show),p(d.pct_no_show)+" от регистраций"],
+    ["Участники к плану",d.plan_att?p(d.pct_plan_att):"—",d.plan_att?"план "+n(d.plan_att):""],
+    ["Ждут разметки",n(d.pending),d.pending?"вебинар ещё не прошёл":""],
+  ].map(([l,v,e])=>`<div class="kpi"><b>${v}</b>${e?`<em>${e}</em>`:""}<span>${l}</span></div>`).join("");
+
+  const notes=[`План: ${d.plan_note}.`];
+  if(d.date_note)notes.push(`Дата вебинара взята из amoCRM: ${d.date_note}.`);
+  if(d.late)notes.push(`${n(d.late)} регистраций после даты вебинара — в недельную разбивку не вошли.`);
+  if(!d.site_visitors)notes.push(`Посетители сайта не заданы — конверсия в регистрацию не считается.`);
+  $("notes").innerHTML=`<div class="note${d.site_visitors?"":" warn"}">${notes.join(" ")}</div>`;
+
+  const max=Math.max(...d.sources.map(s=>s.count),1);
+  $("src").innerHTML=`<table><thead><tr><th>Источник</th><th>Регистраций</th>
+    <th style="width:150px"></th><th>Доля</th></tr></thead><tbody>
+    ${d.sources.map(s=>`<tr><td>${s.name}</td><td>${n(s.count)}</td>
+      <td><div class="track"><i style="width:${Math.round(100*s.count/max)}%"></i></div></td>
+      <td>${p(s.pct)}</td></tr>`).join("")}
+    </tbody><tfoot><tr><td>Итого</td><td>${n(d.ext_regs)}</td><td></td><td>100%</td></tr></tfoot></table>`;
+
+  let cum=0;
+  $("weeks").innerHTML=d.weeks.length?`<table><thead><tr><th>Неделя</th>
+    <th>Посетители сайта</th><th>Регистраций</th><th>Нарастающим</th>
+    <th>Сотрудники</th><th>Участие</th><th>Не участие</th></tr></thead><tbody>
+    ${d.weeks.map(w=>{cum+=w.total;return`<tr><td>${w.week}</td>
+      <td>${w.visits==null?"·":n(w.visits)}</td><td>${n(w.total)}</td><td>${n(cum)}</td>
+      <td>${w.staff||"·"}</td><td>${w.attended||"·"}</td><td>${w.no_show||"·"}</td></tr>`}).join("")}
+    </tbody><tfoot><tr><td>Итого</td><td>${d.site_visitors?n(d.site_visitors):"·"}</td>
+    <td>${n(cum)}</td><td>${n(cum)}</td><td>${n(d.staff)}</td>
+    <td>${n(d.attended_all)}</td><td>${n(d.no_show_all)}</td></tr></tfoot></table>`
+    :'<div style="color:var(--muted);text-align:center;padding:20px 0">Нет данных</div>';
+}
+init();
+</script></body></html>
+"""
+
+
+def main():
+    if not SUBDOMAIN or not TOKEN:
+        sys.exit("Задайте AMO_SUBDOMAIN и AMO_TOKEN.")
+
+    events = collect()
+    meta = save_meta(load_meta(), events.keys())
+    report = build(events, meta)
+
+    html = (TEMPLATE
+            .replace("__DATA__", json.dumps(report, ensure_ascii=False))
+            .replace("__BUILT__", datetime.now().strftime("%d.%m.%Y %H:%M")))
+    with open(OUT_PATH, "w", encoding="utf-8") as f:
+        f.write(html)
+
+    print(f"\nГотово: {os.path.abspath(OUT_PATH)}\n")
+    for code, r in sorted(report.items(),
+                          key=lambda x: x[1]["date"] or "", reverse=True):
+        cr = r["pct_attended"]
+        print(f"  {r['name']:<12} всего {r['total_regs']:>5}  "
+              f"сотр. {r['staff']:>4}  внешних {r['ext_regs']:>5}  "
+              f"участие {r['ext_attended']:>5}  "
+              f"CR {cr if cr is not None else '—'}%")
+
+
+if __name__ == "__main__":
+    main()
