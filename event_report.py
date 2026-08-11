@@ -24,6 +24,11 @@ import time
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 
+# Часовой пояс аккаунта amoCRM. Все даты (создание сделки, дата ивента)
+# приходят таймстампами и должны читаться в нём, иначе полночь по Москве
+# превращается в предыдущий день по UTC.
+AMO_TZ = timezone(timedelta(hours=3))
+
 import requests
 
 # ── Конфигурация amoCRM ───────────────────────────────────────────────
@@ -48,7 +53,7 @@ DATE_FIELD_ID = 1205191            # Дата ивента
 # Как называется серия в заголовке отчёта. Ключ — префикс кода ивента.
 SERIES_NAMES = {
     "ml": "Изменение медиаландшафта",
-    "e-comm": "E-comm",
+    "e-comm": "Изменение медиаландшафта. E-commerce",
     "conf": "Конференция",
 }
 
@@ -143,14 +148,19 @@ def lead_tags(lead):
 
 
 def parse_date_value(raw):
-    """Дата из поля amoCRM. Обычно unix-таймстамп, но бывает и строка."""
+    """Дата из поля amoCRM. Обычно unix-таймстамп, но бывает и строка.
+
+    Важно: amoCRM хранит дату как полночь по времени аккаунта (Москва, UTC+3).
+    При переводе в UTC получилась бы предыдущая дата, поэтому считаем
+    в московском поясе.
+    """
     if raw in (None, "", 0):
         return None
     # unix-таймстамп (число или строка из цифр)
     try:
         ts = int(raw)
         if ts > 10_000_000:  # отсекаем случайные мелкие числа
-            return datetime.fromtimestamp(ts, tz=timezone.utc).date().isoformat()
+            return datetime.fromtimestamp(ts, tz=AMO_TZ).date().isoformat()
     except (ValueError, TypeError, OSError, OverflowError):
         pass
     # строковые варианты: 2026-06-16, 16.06.2026, 16/06/2026
@@ -266,7 +276,7 @@ def collect():
             lead.get("status_id"), (f"этап {lead.get('status_id')}", "other"))
 
         created = datetime.fromtimestamp(
-            lead.get("created_at") or 0, tz=timezone.utc)
+            lead.get("created_at") or 0, tz=AMO_TZ)
 
         # Дата вебинара из поля сделки (если заполнено)
         webinar_date = None
@@ -437,6 +447,7 @@ def build(events, meta):
         report[code] = {
             "code": code,
             "name": build_name(series, event_date, m, code),
+            "series_title": SERIES_NAMES.get(series, code),
             "date": event_date,
             "date_note": date_notes.get(code),
             "total_regs": total_regs,
@@ -486,45 +497,59 @@ TEMPLATE = """<!DOCTYPE html>
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Отчёт по вебинарам</title>
 <style>
-:root{--bg:#eef1f6;--card:#fff;--ink:#1b2233;--muted:#7b8598;--line:#dde3ec;
---blue:#2a78d6;--soft:#f5f7fb}
+:root{--bg:#000;--card:#0e0e10;--card2:#17171a;--ink:#fff;
+--muted:#8a8a92;--line:#232327;--sand:#c9a86a;
+--accent:#9b7fd4;--accent2:#b9a7e4}
+/* Тема серии: ML — сиреневая, E-comm — мятная, как в макетах */
+body[data-series="ml"]{--accent:#9b7fd4;--accent2:#b9a7e4}
+body[data-series="e-comm"]{--accent:#7ec9cd;--accent2:#a9dfe3}
+body[data-series="conf"]{--accent:#c9a86a;--accent2:#e0c795}
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--ink);
-font:15px/1.5 -apple-system,"Segoe UI",Roboto,Helvetica,Arial,sans-serif}
-.wrap{max-width:1200px;margin:0 auto;padding:26px 20px 60px}
+font:15px/1.55 -apple-system,"Segoe UI",Roboto,Helvetica,Arial,sans-serif}
+.wrap{max-width:1200px;margin:0 auto;padding:34px 20px 70px}
+.brand{font:700 13px/1 ui-monospace,Menlo,monospace;letter-spacing:.32em;
+color:var(--ink);margin-bottom:26px}
 select{appearance:none;background:var(--card);border:1px solid var(--line);
-border-radius:8px;padding:10px 32px 10px 13px;font:inherit;min-width:260px;
-cursor:pointer;margin-bottom:20px}
-select:focus-visible{outline:2px solid var(--blue);outline-offset:2px}
-.eyebrow{font:600 11px/1 ui-monospace,Menlo,monospace;letter-spacing:.14em;
-text-transform:uppercase;color:var(--muted);margin-bottom:8px}
-h1{font-size:27px;margin:0 0 20px;letter-spacing:-.02em}
-h2{font-size:17px;margin:30px 0 12px}
-h2 span{font:400 12px ui-monospace,Menlo,monospace;color:var(--muted);margin-left:8px}
-.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:20px 22px}
-.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(155px,1fr));gap:12px}
-.kpi{background:var(--soft);border-radius:9px;padding:13px 15px}
-.kpi b{display:block;font-size:25px;font-weight:700;letter-spacing:-.02em;
+border-radius:999px;padding:12px 36px 12px 20px;font:inherit;color:var(--ink);
+min-width:280px;cursor:pointer;margin-bottom:24px}
+select:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.eyebrow{font:500 13px/1 -apple-system,"Segoe UI",Roboto,sans-serif;
+letter-spacing:.14em;text-transform:uppercase;color:var(--accent);margin-bottom:14px}
+h1{font-size:40px;margin:0 0 12px;letter-spacing:-.035em;font-weight:500;line-height:1.05}
+.tagline{font-size:13px;letter-spacing:.12em;text-transform:uppercase;
+color:var(--sand);margin-bottom:26px}
+h2{font-size:17px;margin:36px 0 13px;font-weight:500}
+h2 span{font-size:12px;letter-spacing:.1em;text-transform:uppercase;
+color:var(--muted);margin-left:10px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:20px;padding:24px 26px}
+.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(158px,1fr));gap:12px}
+.kpi{background:var(--card2);border-radius:16px;padding:16px 18px}
+.kpi b{display:block;font-size:28px;font-weight:500;letter-spacing:-.035em;
 font-variant-numeric:tabular-nums}
-.kpi em{font-style:normal;font-size:12px;color:var(--blue);font-weight:600;display:block}
-.kpi span{font-size:12px;color:var(--muted);display:block;margin-top:2px}
+.kpi em{font-style:normal;font-size:12px;color:var(--accent);font-weight:500;
+display:block;margin-top:4px}
+.kpi span{font-size:12px;color:var(--muted);display:block;margin-top:4px}
 table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}
-th{text-align:right;font:600 10px/1.3 ui-monospace,Menlo,monospace;letter-spacing:.06em;
-text-transform:uppercase;color:var(--muted);padding:0 8px 9px 0;
-border-bottom:1px solid var(--line);vertical-align:bottom}
+th{text-align:right;font:500 11px/1.3 -apple-system,"Segoe UI",Roboto,sans-serif;
+letter-spacing:.1em;text-transform:uppercase;color:var(--muted);
+padding:0 8px 11px 0;border-bottom:1px solid var(--line);vertical-align:bottom}
 th:first-child,td:first-child{text-align:left}
-td{padding:9px 8px 9px 0;border-bottom:1px solid var(--line);text-align:right;font-size:14px}
+td{padding:11px 8px 11px 0;border-bottom:1px solid var(--line);text-align:right;font-size:14px}
 tbody tr:last-child td{border-bottom:0}
-tfoot td{font-weight:700;border-top:2px solid var(--line);border-bottom:0}
-.track{background:var(--soft);border-radius:4px;height:7px;overflow:hidden;min-width:70px}
-.track i{display:block;height:100%;background:var(--blue);border-radius:4px}
-.note{background:#f7f9fc;border:1px solid var(--line);border-radius:9px;
-padding:11px 15px;font-size:13.5px;color:var(--muted);margin-top:14px}
-.warn{background:#fff6e6;border-color:#f3dcae;color:#7a5410}
-.built{margin-top:34px;font-size:12px;color:var(--muted)}
+tfoot td{font-weight:500;border-top:1px solid #34343a;border-bottom:0}
+.track{background:#000;border-radius:999px;height:6px;overflow:hidden;min-width:70px}
+.track i{display:block;height:100%;border-radius:999px;
+background:linear-gradient(90deg,var(--accent),var(--accent2))}
+.note{background:var(--card2);border:1px solid var(--line);border-radius:16px;
+padding:13px 18px;font-size:13.5px;color:var(--muted);margin-top:16px}
+.warn{background:#241d0f;border-color:#4a3c1c;color:var(--sand)}
+.built{margin-top:40px;font-size:12px;color:var(--muted)}
 </style></head><body><div class="wrap">
+<div class="brand">RORE</div>
 <select id="ev"></select>
 <div class="eyebrow" id="eyebrow"></div><h1 id="title"></h1>
+<div class="tagline" id="tagline"></div>
 <div class="card"><div class="kpis" id="kpis"></div><div id="notes"></div></div>
 <h2>Источники регистраций <span>без сотрудников</span></h2>
 <div class="card" id="src"></div>
@@ -547,8 +572,20 @@ function init(){
 
 function render(){
   const d=DATA[$("ev").value];
-  $("eyebrow").textContent=(d.date?`Вебинар ${d.date.split("-").reverse().join(".")} · `:"")+`код ${d.code}`;
-  $("title").textContent=d.name;
+  const MONTHS=["января","февраля","марта","апреля","мая","июня","июля",
+                "августа","сентября","октября","ноября","декабря"];
+  let head=`код ${d.code}`;
+  if(d.date){const[y,m,dd]=d.date.split("-");
+    head=`${+dd} ${MONTHS[+m-1]} ${y}`;}
+  $("eyebrow").textContent=head;
+  $("title").textContent=d.series_title||d.name;
+
+  // Тема оформления и подпись зависят от серии вебинара
+  document.body.dataset.series=d.series||"ml";
+  const TAGLINES={"ml":"Рекламные стратегии, аналитика, тренды",
+    "e-comm":"Аналитика рынка, кейсы, новинки контента",
+    "conf":"Конференция"};
+  $("tagline").textContent=TAGLINES[d.series]||"";
 
   $("kpis").innerHTML=[
     ["Посетители сайта",n(d.site_visitors),d.pct_site_to_reg!=null?p(d.pct_site_to_reg)+" в регистрацию":""],
