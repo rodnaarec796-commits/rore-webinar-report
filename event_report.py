@@ -222,6 +222,15 @@ def fetch_metrika(date_from, date_to, counter=None):
     counter = counter or METRIKA_COUNTER
     if not (counter and METRIKA_TOKEN):
         return None
+
+    # Метрика не отдаёт статистику за будущие даты. У предстоящих вебинаров
+    # дата ещё не наступила — обрезаем период по сегодняшнему дню.
+    today = datetime.now(tz=AMO_TZ).date().isoformat()
+    if date_to > today:
+        date_to = today
+    if date_from > date_to:
+        return None
+
     try:
         r = requests.get(
             "https://api-metrika.yandex.net/stat/v1/data",
