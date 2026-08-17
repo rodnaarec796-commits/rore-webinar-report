@@ -230,13 +230,22 @@ def fetch_metrika(date_from, date_to, counter=None):
                 "ids": counter,
                 "metrics": "ym:s:visits",
                 "dimensions": "ym:s:date",
+                "group": "day",      # без этого Метрика группирует по неделям
                 "date1": date_from,
                 "date2": date_to,
-                "limit": 1000,
+                "limit": 100000,     # дней в периоде может быть больше 100
+                "accuracy": "full",
             }, timeout=30)
         if r.status_code != 200:
-            print(f"  Метрика (счётчик {counter}) вернула {r.status_code} "
-                  f"— беру посетителей из events.json")
+            reason = ""
+            try:
+                errs = r.json().get("errors") or []
+                reason = "; ".join(e.get("message", "") for e in errs)
+            except Exception:
+                reason = r.text[:200]
+            print(f"  Метрика вернула {r.status_code} за {date_from}..{date_to}"
+                  f"{' — ' + reason if reason else ''}"
+                  f" — беру посетителей из events.json")
             return None
         data = r.json()
         by_week = defaultdict(int)
@@ -637,9 +646,11 @@ def main():
     meta = save_meta(load_meta(), events.keys())
     report = build(events, meta)
 
+    # Время сборки — по Москве: скрипт может выполняться на сервере в UTC
+    built = datetime.now(tz=AMO_TZ).strftime("%d.%m.%Y %H:%M")
     html = (TEMPLATE
             .replace("__DATA__", json.dumps(report, ensure_ascii=False))
-            .replace("__BUILT__", datetime.now().strftime("%d.%m.%Y %H:%M")))
+            .replace("__BUILT__", built + " МСК"))
     with open(OUT_PATH, "w", encoding="utf-8") as f:
         f.write(html)
 
