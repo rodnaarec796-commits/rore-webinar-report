@@ -76,6 +76,8 @@ SOURCE_BY_UTM = {
     "offline_event": "Офлайн-мероприятия",
     "webinar": "Вебинары",
     "speaker": "Спикеры",
+    "speaker_invite": SPEAKER_STORIES,
+    "employees_invite": STAFF_STORIES,
     "website": "Сайты",
     "yandex": "Поисковая реклама",
     "vk_ads": "Таргетированная реклама",
