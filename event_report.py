@@ -62,25 +62,27 @@ SERIES_NAMES = {
 # они находятся по названию (utm_source, «UTM source»).
 UTM_KEYS = ("source", "medium", "campaign", "content", "term")
 
-# Откуда пришёл лид — по utm_source, категории как на листе «Унификатор UTM».
-UTM_CATEGORIES = {
-    "email": "Наши рассылки (CRM)",
-    "messenger": "Наши рассылки (CRM)",
-    "sms": "Наши рассылки (CRM)",
-    "pop-up": "Наши рассылки (CRM)",
-    "partner": "Партнеры",
-    "social": "Наши соцсети",
-    "social_paid": "Платные посевы",
+# Какой «Источник лида» соответствует меткам — по листу «Унификатор UTM».
+# Значения справа должны совпадать с вариантами поля в amoCRM.
+SPEAKER_STORIES = "Спикеры, публикующие истории в своих каналах"
+STAFF_STORIES = "Сотрудники, публикующие истории в своих каналах"
+SOURCE_BY_UTM = {
+    "email": "Email-рассылка",
+    "sms": "SMS-рассылка",
+    "partner": "PR-партнеры",
+    "partner_paid": "Платные PR-публикации",
+    "social": "Социальные сети и мессенджеры",
+    "social_paid": "Платное продвижение в социальных сетях",
     "offline_event": "Офлайн-мероприятия",
     "webinar": "Вебинары",
     "speaker": "Спикеры",
-    "employees": "Сотрудники",
+    "website": "Сайты",
     "yandex": "Поисковая реклама",
     "vk_ads": "Таргетированная реклама",
     "tg_ads": "Таргетированная реклама",
-    "partner_paid": "Платные PR-партнеры",
-    "website": "Сайт",
 }
+# Сотрудники, которых в унификаторе отмечают как partner + фамилия
+STAFF_MEDIUMS = {"nikolyuk"}
 
 # Порядок вывода источников; всё, чего нет в списке, уходит в конец.
 SOURCE_ORDER = [
@@ -89,6 +91,8 @@ SOURCE_ORDER = [
     "Платное продвижение в социальных сетях",
     "Социальные сети и мессенджеры", "Telegram-бот", "SMS-рассылка",
     "Сайты", "Вебинары", "Офлайн-мероприятия", "Спикеры", "Сотрудники",
+    "Спикеры, публикующие истории в своих каналах",
+    "Сотрудники, публикующие истории в своих каналах",
 ]
 
 PLAN_GROWTH = 1.30                 # план = факт прошлого вебинара + 30%
@@ -181,13 +185,27 @@ def utm_values(lead):
     return [found.get(k, "") for k in UTM_KEYS]
 
 
-def utm_category(utm):
+def expected_source(utm):
+    """«Источник лида», который следует из меток; "" — не определить."""
     source, medium = utm[0].lower(), utm[1].lower()
+    if source == "partner" and medium == "speaker":
+        return SPEAKER_STORIES
+    if source == "partner" and medium in STAFF_MEDIUMS:
+        return STAFF_STORIES
+    if source == "employees":
+        return "Сотрудники" if medium in ("", "rore") else STAFF_STORIES
+    if source == "messenger":
+        return ("Telegram-бот" if medium == "tg_bot"
+                else "Социальные сети и мессенджеры")
+    if source == "pop-up":
+        return "Сайты" if medium == "mainpage" else ""
+    return SOURCE_BY_UTM.get(source, "")
+
+
+def utm_category(utm):
     if not any(utm):
         return "Без UTM-меток"
-    if source == "pop-up" and medium == "mainpage":   # попап на сайте
-        return "Сайт"
-    return UTM_CATEGORIES.get(source, "Другие метки")
+    return expected_source(utm) or "Другие метки"
 
 
 def utm_date(utm):
@@ -334,9 +352,27 @@ def fetch_metrika(date_from, date_to, counter=None):
         return None
 
 
+def check_source(lead, code, source, utm):
+    """Строка для списка проблем или None, если источник в порядке."""
+    expected = expected_source(utm)
+    empty = source == "Не указан"
+    if not empty and (not expected
+                      or source.casefold() == expected.casefold()):
+        return None
+    if empty:
+        problem = ("Не заполнен" if expected
+                   else "Не заполнен, по меткам не определить")
+    else:
+        problem = "Не совпадает с метками"
+    day = datetime.fromtimestamp(lead.get("created_at") or 0, tz=AMO_TZ)
+    return [problem, lead.get("id"), code or "", day.strftime("%d.%m.%Y"),
+            "" if empty else source, expected, *utm]
+
+
 def collect():
     print(f"Загружаю сделки воронки {PIPELINE_ID}...")
     events = defaultdict(list)
+    issues = []
     total = no_event = 0
 
     for lead in paginate("leads",
@@ -345,14 +381,19 @@ def collect():
         total += 1
         fields = field_map(lead)
 
+        # Источник проверяем у всех сделок воронки, даже без ивента
         codes = fields.get(EVENT_FIELD_ID) or []
         code = str(codes[0]).strip() if codes and codes[0] else None
+        srcs = fields.get(SOURCE_FIELD_ID) or []
+        source = str(srcs[0]).strip() if srcs and srcs[0] else "Не указан"
+        utm = utm_values(lead)
+        issue = check_source(lead, code, source, utm)
+        if issue:
+            issues.append(issue)
+
         if not code:
             no_event += 1
             continue
-
-        srcs = fields.get(SOURCE_FIELD_ID) or []
-        source = str(srcs[0]).strip() if srcs and srcs[0] else "Не указан"
 
         stage_name, role = STAGES.get(
             lead.get("status_id"), (f"этап {lead.get('status_id')}", "other"))
@@ -370,7 +411,7 @@ def collect():
             "role": role,
             "stage": stage_name,
             "source": source,
-            "utm": utm_values(lead),
+            "utm": utm,
             "staff": role == "staff" or STAFF_TAG in lead_tags(lead),
             "week": week_monday(created),
             "created": created.date().isoformat(),
@@ -384,7 +425,12 @@ def collect():
     print(f"  сделок с UTM-метками: {with_utm}")
     print(f"  сделок: {total}, без поля ивента: {no_event}, "
           f"ивентов: {len(events)}")
-    return events
+    found = defaultdict(int)
+    for i in issues:
+        found[i[0]] += 1
+    print(f"  проверка источников: {dict(found) or 'всё заполнено верно'}")
+    return events, {"total": total, "rows": issues,
+                    "url": f"https://{SUBDOMAIN}.amocrm.ru/leads/detail/"}
 
 
 def series_of(code, meta_entry):
@@ -505,9 +551,10 @@ def build(events, meta):
         for l in leads:
             if not l["staff"]:
                 src[l["source"]] += 1
-        names = [s for s in SOURCE_ORDER if src.get(s)]
+        names = list(SOURCE_ORDER)     # нулевые тоже показываем
         names += sorted(s for s in src if s not in SOURCE_ORDER)
-        sources = [{"name": s, "count": src[s], "pct": pct(src[s], ext_regs)}
+        sources = [{"name": s, "count": src.get(s, 0),
+                    "pct": pct(src.get(s, 0), ext_regs)}
                    for s in names]
 
         # UTM: дата заявки + набор меток, тоже без сотрудников.
@@ -670,9 +717,12 @@ padding:8px 16px;font:inherit;font-size:13px;color:var(--muted);cursor:pointer}
 <div class="card" id="utm"></div>
 <h2>По неделям <span>до даты вебинара включительно</span></h2>
 <div class="card" id="weeks"></div>
+<h2>Проверка источников лида <span>вся воронка «Медиаландшафт»</span></h2>
+<div class="card" id="check"></div>
 <div class="built" id="built"></div></div>
 <script>
 const DATA=__DATA__;
+const CHECK=__CHECK__;
 const $=i=>document.getElementById(i);
 const n=v=>v==null?"—":v.toLocaleString("ru-RU");
 const p=v=>v==null?"—":String(v).replace(".",",")+"%";
@@ -683,6 +733,24 @@ function init(){
   $("ev").addEventListener("change",render);
   $("built").textContent="Обновлено __BUILT__";
   render();
+  renderCheck();
+}
+
+function renderCheck(){
+  const count={};
+  CHECK.rows.forEach(r=>count[r[0]]=(count[r[0]]||0)+1);
+  if(!CHECK.rows.length){$("check").innerHTML=
+    `Проверено сделок: ${n(CHECK.total)}. Расхождений нет.`;return;}
+  $("check").innerHTML=`<table><thead><tr><th>Проблема</th><th>Сделок</th></tr></thead>
+    <tbody>${Object.entries(count).map(([k,v])=>`<tr><td>${k}</td><td>${n(v)}</td></tr>`).join("")}
+    </tbody></table><div class="note">Проверено сделок: ${n(CHECK.total)}.
+    Отчёт ничего не меняет в amoCRM.</div>
+    <div class="bar" style="margin:16px 0 0"><button id="bad">⬇ Скачать список сделок (Excel)</button></div>`;
+  $("bad").onclick=()=>saveCsv("proverka-istochnikov.csv",[
+    ["Проблема","ID сделки","Ссылка","Ивент","Дата заявки","Источник сейчас",
+     "Должен быть по меткам","utm_source","utm_medium","utm_campaign",
+     "utm_content","utm_term"],
+    ...CHECK.rows.map(([problem,id,...rest])=>[problem,id,CHECK.url+id,...rest])]);
 }
 
 function render(){
@@ -831,7 +899,7 @@ def main():
     if not SUBDOMAIN or not TOKEN:
         sys.exit("Задайте AMO_SUBDOMAIN и AMO_TOKEN.")
 
-    events = collect()
+    events, check = collect()
     meta = save_meta(load_meta(), events.keys())
     report = build(events, meta)
 
@@ -839,6 +907,8 @@ def main():
     built = datetime.now(tz=AMO_TZ).strftime("%d.%m.%Y %H:%M")
     html = (TEMPLATE
             .replace("__DATA__", json.dumps(report, ensure_ascii=False)
+                                 .replace("<", "\\u003c"))
+            .replace("__CHECK__", json.dumps(check, ensure_ascii=False)
                                  .replace("<", "\\u003c"))
             .replace("__BUILT__", built + " МСК"))
     with open(OUT_PATH, "w", encoding="utf-8") as f:
