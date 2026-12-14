@@ -755,6 +755,18 @@ function group(rows,key){
   return[...m.values()];
 }
 
+// Формат для русского Excel: «;» и BOM. Апостроф перед =+-@ не даёт
+// значению метки выполниться как формуле.
+function saveCsv(name,table){
+  const cell=v=>{let s=String(v);if(/^[=+\\-@\\t\\r]/.test(s))s="'"+s;
+    return`"${s.replace(/"/g,'""')}"`;};
+  const text="\\ufeff"+table.map(r=>r.map(cell).join(";")).join("\\r\\n");
+  const a=document.createElement("a");
+  a.href=URL.createObjectURL(new Blob([text],{type:"text/csv;charset=utf-8"}));
+  a.download=name;document.body.appendChild(a);a.click();a.remove();
+  setTimeout(()=>URL.revokeObjectURL(a.href),1000);
+}
+
 function renderUtm(){
   const all=DATA[$("ev").value].utm;
   if(!all.length){$("utm").innerHTML='<div style="color:var(--muted)">Нет данных</div>';return;}
@@ -778,6 +790,7 @@ function renderUtm(){
       <button data-mode="tags" aria-pressed="${!byDay}">По меткам</button>
       <select id="cat"><option value="">Все категории</option>
       ${cats.map(c=>`<option ${c.cat===utmCat?"selected":""}>${c.cat}</option>`).join("")}</select>
+      <button id="csv">⬇ Скачать таблицу (Excel)</button>
     </div>
     <div class="scroll"><table><thead><tr>
       ${byDay?'<th class="l">Дата заявки</th>':""}<th class="l">Откуда</th>
@@ -793,9 +806,21 @@ function renderUtm(){
       <td>${n(sum("count"))}</td><td>${n(sum("attended"))}</td>
       ${byDay?"":"<td></td><td></td>"}</tr></tfoot></table></div>`;
 
-  $("utm").querySelectorAll("button").forEach(b=>
+  $("utm").querySelectorAll("button[data-mode]").forEach(b=>
     b.onclick=()=>{utmMode=b.dataset.mode;renderUtm();});
   $("cat").onchange=e=>{utmCat=e.target.value;renderUtm();};
+  // Выгружается то, что выбрано сейчас: вебинар, вид и категория
+  $("csv").onclick=()=>{
+    const code=$("ev").value;
+    const head=[...(byDay?["Дата заявки"]:[]),"Откуда","utm_source","utm_medium",
+      "utm_campaign","utm_content","utm_term","Дата в метке","Лидов","Участие",
+      ...(byDay?[]:["Первая заявка","Последняя"])];
+    const date=s=>s?dmy(s):"";
+    const body=rows.map(r=>[...(byDay?[date(r.day)]:[]),r.cat,...r.utm,
+      date(r.tag_date),r.count,r.attended,
+      ...(byDay?[]:[date(r.first),date(r.last)])]);
+    saveCsv(`utm_${code}_${byDay?"po-datam":"po-metkam"}.csv`,[head,...body]);
+  };
 }
 init();
 </script></body></html>
