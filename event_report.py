@@ -57,6 +57,31 @@ SERIES_NAMES = {
     "conf": "Конференция",
 }
 
+# UTM-метки сделки. amoCRM хранит их в служебных полях с кодами
+# UTM_SOURCE, UTM_MEDIUM и т.д.; если метки заведены обычными полями,
+# они находятся по названию (utm_source, «UTM source»).
+UTM_KEYS = ("source", "medium", "campaign", "content", "term")
+
+# Откуда пришёл лид — по utm_source, категории как на листе «Унификатор UTM».
+UTM_CATEGORIES = {
+    "email": "Наши рассылки (CRM)",
+    "messenger": "Наши рассылки (CRM)",
+    "sms": "Наши рассылки (CRM)",
+    "pop-up": "Наши рассылки (CRM)",
+    "partner": "Партнеры",
+    "social": "Наши соцсети",
+    "social_paid": "Платные посевы",
+    "offline_event": "Офлайн-мероприятия",
+    "webinar": "Вебинары",
+    "speaker": "Спикеры",
+    "employees": "Сотрудники",
+    "yandex": "Поисковая реклама",
+    "vk_ads": "Таргетированная реклама",
+    "tg_ads": "Таргетированная реклама",
+    "partner_paid": "Платные PR-партнеры",
+    "website": "Сайт",
+}
+
 # Порядок вывода источников; всё, чего нет в списке, уходит в конец.
 SOURCE_ORDER = [
     "Email-рассылка", "PR-партнеры", "Платные PR-публикации",
@@ -140,6 +165,45 @@ def field_map(lead):
         out[cf.get("field_id")] = [v.get("value")
                                    for v in (cf.get("values") or [])]
     return out
+
+
+def utm_values(lead):
+    """[source, medium, campaign, content, term]; пустая строка — метки нет."""
+    found = {}
+    for cf in (lead.get("custom_fields_values") or []):
+        for label in (cf.get("field_code"), cf.get("field_name")):
+            key = re.sub(r"[\s\-]+", "_", str(label or "").strip().lower())
+            if key.startswith("utm_") and key[4:] in UTM_KEYS:
+                values = cf.get("values") or [{}]
+                value = str(values[0].get("value") or "").strip()
+                if value:
+                    found.setdefault(key[4:], value)
+    return [found.get(k, "") for k in UTM_KEYS]
+
+
+def utm_category(utm):
+    source, medium = utm[0].lower(), utm[1].lower()
+    if not any(utm):
+        return "Без UTM-меток"
+    if source == "pop-up" and medium == "mainpage":   # попап на сайте
+        return "Сайт"
+    return UTM_CATEGORIES.get(source, "Другие метки")
+
+
+def utm_date(utm):
+    """Дата рассылки/публикации из метки в формате ДДММГГ.
+
+    Обычно стоит в utm_term, в рассылках — в utm_content. Ведущий ноль
+    иногда теряется (40926 = 04.09.26).
+    """
+    for value in (utm[4], utm[3]):
+        if re.fullmatch(r"\d{5,6}", value):
+            try:
+                return datetime.strptime(
+                    value.zfill(6), "%d%m%y").date().isoformat()
+            except ValueError:
+                pass
+    return ""
 
 
 def lead_tags(lead):
@@ -306,6 +370,7 @@ def collect():
             "role": role,
             "stage": stage_name,
             "source": source,
+            "utm": utm_values(lead),
             "staff": role == "staff" or STAFF_TAG in lead_tags(lead),
             "week": week_monday(created),
             "created": created.date().isoformat(),
@@ -315,6 +380,8 @@ def collect():
         if total % 1000 == 0:
             print(f"  обработано {total}")
 
+    with_utm = sum(1 for ls in events.values() for l in ls if any(l["utm"]))
+    print(f"  сделок с UTM-метками: {with_utm}")
     print(f"  сделок: {total}, без поля ивента: {no_event}, "
           f"ивентов: {len(events)}")
     return events
@@ -443,6 +510,23 @@ def build(events, meta):
         sources = [{"name": s, "count": src[s], "pct": pct(src[s], ext_regs)}
                    for s in names]
 
+        # UTM: дата заявки + набор меток, тоже без сотрудников.
+        # Только агрегаты: страница публичная, данных о людях в ней нет.
+        utm_counts = defaultdict(lambda: [0, 0])
+        for l in leads:
+            if not l["staff"]:
+                c = utm_counts[(l["created"], *l["utm"])]
+                c[0] += 1
+                c[1] += l["role"] == "attended"
+        utm_rows = [{
+            "day": day,
+            "cat": utm_category(utm),
+            "utm": utm,
+            "tag_date": utm_date(utm),
+            "count": c[0],
+            "attended": c[1],
+        } for (day, *utm), c in sorted(utm_counts.items())]
+
         # План: ручной приоритетнее, иначе от прошлого вебинара своей серии
         plan_reg = m.get("план_регистраций") or 0
         plan_att = m.get("план_участников") or 0
@@ -489,6 +573,7 @@ def build(events, meta):
             "pct_plan_att": pct(ext_attended, plan_att),
             "weeks": week_rows,
             "sources": sources,
+            "utm": utm_rows,
         }
 
         report[code]["series"] = series
@@ -562,6 +647,16 @@ background:linear-gradient(90deg,var(--accent),var(--accent2))}
 .note{background:var(--card2);border:1px solid var(--line);border-radius:16px;
 padding:13px 18px;font-size:13.5px;color:var(--muted);margin-top:16px}
 .warn{background:#241d0f;border-color:#4a3c1c;color:var(--sand)}
+.bar{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:16px;align-items:center}
+.bar button{background:var(--card2);border:1px solid var(--line);border-radius:999px;
+padding:8px 16px;font:inherit;font-size:13px;color:var(--muted);cursor:pointer}
+.bar button[aria-pressed="true"]{border-color:var(--accent);color:var(--ink)}
+.bar select{min-width:230px;margin:0;padding:8px 32px 8px 16px;font-size:13px}
+.scroll{overflow:auto;max-height:560px}
+#utm th{position:sticky;top:0;background:var(--card)}
+#utm td{font-size:13px;white-space:nowrap}
+#utm th.l,#utm td.l{text-align:left}
+.sum{margin-bottom:22px}
 .built{margin-top:40px;font-size:12px;color:var(--muted)}
 </style></head><body><div class="wrap">
 <div class="brand">RORE</div>
@@ -571,6 +666,8 @@ padding:13px 18px;font-size:13.5px;color:var(--muted);margin-top:16px}
 <div class="card"><div class="kpis" id="kpis"></div><div id="notes"></div></div>
 <h2>Источники регистраций <span>без сотрудников</span></h2>
 <div class="card" id="src"></div>
+<h2>UTM-метки: откуда и когда пришли лиды <span>без сотрудников</span></h2>
+<div class="card" id="utm"></div>
 <h2>По неделям <span>до даты вебинара включительно</span></h2>
 <div class="card" id="weeks"></div>
 <div class="built" id="built"></div></div>
@@ -630,6 +727,8 @@ function render(){
       <td>${p(s.pct)}</td></tr>`).join("")}
     </tbody><tfoot><tr><td>Итого</td><td>${n(d.ext_regs)}</td><td></td><td>100%</td></tr></tfoot></table>`;
 
+  renderUtm();
+
   let cum=0;
   $("weeks").innerHTML=d.weeks.length?`<table><thead><tr><th>Неделя</th>
     <th>Посетители сайта</th><th>Регистраций</th><th>Нарастающим</th>
@@ -641,6 +740,62 @@ function render(){
     <td>${n(cum)}</td><td>${n(cum)}</td><td>${n(d.staff)}</td>
     <td>${n(d.attended_all)}</td><td>${n(d.no_show_all)}</td></tr></tfoot></table>`
     :'<div style="color:var(--muted);text-align:center;padding:20px 0">Нет данных</div>';
+}
+let utmMode="days",utmCat="";
+const esc=s=>String(s).replace(/[&<>"']/g,c=>`&#${c.charCodeAt(0)};`);
+const dmy=s=>s?s.split("-").reverse().join("."):"—";
+
+function group(rows,key){
+  const m=new Map();
+  rows.forEach(r=>{const k=key(r);
+    const g=m.get(k)||{...r,count:0,attended:0,first:r.day,last:r.day};
+    g.count+=r.count;g.attended+=r.attended;
+    if(r.day<g.first)g.first=r.day;if(r.day>g.last)g.last=r.day;
+    m.set(k,g);});
+  return[...m.values()];
+}
+
+function renderUtm(){
+  const all=DATA[$("ev").value].utm;
+  if(!all.length){$("utm").innerHTML='<div style="color:var(--muted)">Нет данных</div>';return;}
+  const cats=group(all,r=>r.cat).sort((a,b)=>b.count-a.count);
+  if(!cats.some(c=>c.cat===utmCat))utmCat="";
+  const total=all.reduce((a,r)=>a+r.count,0);
+  const shown=utmCat?all.filter(r=>r.cat===utmCat):all;
+  const byDay=utmMode==="days";
+  const rows=group(shown,r=>JSON.stringify(byDay?[r.day,r.utm]:r.utm))
+    .sort((a,b)=>byDay?b.day.localeCompare(a.day)||b.count-a.count:b.count-a.count);
+  const tags=r=>r.utm.map(v=>`<td class="l">${v?esc(v):"·"}</td>`).join("");
+  const sum=k=>rows.reduce((a,r)=>a+r[k],0);
+
+  $("utm").innerHTML=`<div class="scroll sum"><table><thead><tr><th>Откуда</th>
+    <th>Лидов</th><th>Доля</th><th>Участие</th></tr></thead><tbody>
+    ${cats.map(c=>`<tr><td class="l">${c.cat}</td><td>${n(c.count)}</td>
+      <td>${p(Math.round(1000*c.count/total)/10)}</td><td>${n(c.attended)}</td></tr>`).join("")}
+    </tbody></table></div>
+    <div class="bar">
+      <button data-mode="days" aria-pressed="${byDay}">По датам</button>
+      <button data-mode="tags" aria-pressed="${!byDay}">По меткам</button>
+      <select id="cat"><option value="">Все категории</option>
+      ${cats.map(c=>`<option ${c.cat===utmCat?"selected":""}>${c.cat}</option>`).join("")}</select>
+    </div>
+    <div class="scroll"><table><thead><tr>
+      ${byDay?'<th class="l">Дата заявки</th>':""}<th class="l">Откуда</th>
+      <th class="l">utm_source</th><th class="l">utm_medium</th><th class="l">utm_campaign</th>
+      <th class="l">utm_content</th><th class="l">utm_term</th><th>Дата в метке</th>
+      <th>Лидов</th><th>Участие</th>
+      ${byDay?"":"<th>Первая заявка</th><th>Последняя</th>"}</tr></thead><tbody>
+      ${rows.map(r=>`<tr>${byDay?`<td class="l">${dmy(r.day)}</td>`:""}
+        <td class="l">${r.cat}</td>${tags(r)}<td>${dmy(r.tag_date)}</td>
+        <td>${n(r.count)}</td><td>${r.attended||"·"}</td>
+        ${byDay?"":`<td>${dmy(r.first)}</td><td>${dmy(r.last)}</td>`}</tr>`).join("")}
+    </tbody><tfoot><tr><td class="l" colspan="${byDay?8:7}">Итого</td>
+      <td>${n(sum("count"))}</td><td>${n(sum("attended"))}</td>
+      ${byDay?"":"<td></td><td></td>"}</tr></tfoot></table></div>`;
+
+  $("utm").querySelectorAll("button").forEach(b=>
+    b.onclick=()=>{utmMode=b.dataset.mode;renderUtm();});
+  $("cat").onchange=e=>{utmCat=e.target.value;renderUtm();};
 }
 init();
 </script></body></html>
@@ -658,7 +813,8 @@ def main():
     # Время сборки — по Москве: скрипт может выполняться на сервере в UTC
     built = datetime.now(tz=AMO_TZ).strftime("%d.%m.%Y %H:%M")
     html = (TEMPLATE
-            .replace("__DATA__", json.dumps(report, ensure_ascii=False))
+            .replace("__DATA__", json.dumps(report, ensure_ascii=False)
+                                 .replace("<", "\\u003c"))
             .replace("__BUILT__", built + " МСК"))
     with open(OUT_PATH, "w", encoding="utf-8") as f:
         f.write(html)
