@@ -194,6 +194,8 @@ def expected_source(utm):
         return SPEAKER_STORIES
     if source == "partner" and medium in STAFF_MEDIUMS:
         return STAFF_STORIES
+    if source.startswith("crm#") and medium == "email":   # метка системы рассылок
+        return "Email-рассылка"
     if source == "employees":
         return "Сотрудники" if medium in ("", "rore") else STAFF_STORIES
     if source == "messenger":
@@ -202,6 +204,14 @@ def expected_source(utm):
     if source == "pop-up":
         return "Сайты" if medium == "mainpage" else ""
     return SOURCE_BY_UTM.get(source, "")
+
+
+def fill_source(utm):
+    """Чем заполнить пустое поле: по меткам, а без меток — «Органический трафик»."""
+    found = expected_source(utm)
+    if found:
+        return found
+    return "Органический трафик" if not (utm[0] or utm[1]) else ""
 
 
 def utm_category(utm):
@@ -362,6 +372,7 @@ def check_source(lead, code, source, utm):
                       or source.casefold() == expected.casefold()):
         return None
     if empty:
+        expected = fill_source(utm)
         problem = ("Не заполнен" if expected
                    else "Не заполнен, по меткам не определить")
     else:
