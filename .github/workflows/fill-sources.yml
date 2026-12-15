@@ -1,0 +1,43 @@
+name: Заполнить источники лида
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'preview — только показать, apply — записать в amoCRM'
+        type: choice
+        options: [preview, apply]
+        default: preview
+      limit:
+        description: 'Сколько сделок (0 — все). Для пробы поставьте 5'
+        default: '5'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fill-sources
+
+jobs:
+  fill:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install requests
+      - name: Заполнить источники
+        env:
+          AMO_SUBDOMAIN: ${{ secrets.AMO_SUBDOMAIN }}
+          AMO_TOKEN: ${{ secrets.AMO_TOKEN }}
+          MODE: ${{ inputs.mode }}
+          LIMIT: ${{ inputs.limit }}
+        run: python fill_sources.py
+      - name: Сохранить список сделок
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: spisok-sdelok
+          path: fill_sources.csv
+          if-no-files-found: ignore
