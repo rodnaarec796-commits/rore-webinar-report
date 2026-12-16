@@ -97,6 +97,8 @@ SOURCE_ORDER = [
     "Сотрудники, публикующие истории в своих каналах",
 ]
 
+CURVE_DAYS = 60                    # сколько дней до вебинара на кривой набора
+
 PLAN_GROWTH = 1.30                 # план = факт прошлого вебинара + 30%
 
 # Серия вебинара. План считается внутри своей серии: ML от предыдущего ML,
@@ -570,6 +572,22 @@ def build(events, meta):
                     "pct": pct(src.get(s, 0), ext_regs)}
                    for s in names]
 
+        # Кривая набора: сколько внешних регистраций было накоплено
+        # за N дней до вебинара (N = CURVE_DAYS … 0), для сравнения вебинаров.
+        curve = None
+        if event_date:
+            ev = datetime.fromisoformat(event_date).date()
+            before = [0] * (CURVE_DAYS + 1)
+            for l in leads:
+                if l["staff"] or l["created"] > event_date:
+                    continue
+                days = (ev - datetime.fromisoformat(l["created"]).date()).days
+                before[min(days, CURVE_DAYS)] += 1
+            curve, acc = [], 0
+            for d in range(CURVE_DAYS, -1, -1):
+                acc += before[d]
+                curve.append(acc)
+
         # UTM: дата заявки + набор меток, тоже без сотрудников.
         # Только агрегаты: страница публичная, данных о людях в ней нет.
         utm_counts = defaultdict(lambda: [0, 0])
@@ -634,6 +652,7 @@ def build(events, meta):
             "weeks": week_rows,
             "sources": sources,
             "utm": utm_rows,
+            "curve": curve,
         }
 
         report[code]["series"] = series
@@ -707,6 +726,16 @@ background:linear-gradient(90deg,var(--accent),var(--accent2))}
 .note{background:var(--card2);border:1px solid var(--line);border-radius:16px;
 padding:13px 18px;font-size:13.5px;color:var(--muted);margin-top:16px}
 .warn{background:#241d0f;border-color:#4a3c1c;color:var(--sand)}
+.cmp{display:grid;grid-template-columns:repeat(auto-fit,minmax(380px,1fr));gap:22px}
+.cmp h3{font:500 12px/1.3 -apple-system,"Segoe UI",Roboto,sans-serif;letter-spacing:.1em;
+text-transform:uppercase;color:var(--muted);margin:0 0 10px}
+.cmp svg{width:100%;height:auto;display:block;overflow:visible}
+.cmp text{fill:var(--muted);font:11px -apple-system,"Segoe UI",Roboto,sans-serif}
+.cmp .v{fill:var(--ink)}
+.cmp .grid{stroke:var(--line);stroke-width:1}
+.legend{display:flex;flex-wrap:wrap;gap:14px;margin-top:10px;font-size:12px;color:var(--muted)}
+.legend i{display:inline-block;width:18px;height:3px;border-radius:2px;margin-right:6px;vertical-align:middle}
+.up{color:#7fd6a0}.down{color:#e58f8f}
 .bar{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:16px;align-items:center}
 .bar button{background:var(--card2);border:1px solid var(--line);border-radius:999px;
 padding:8px 16px;font:inherit;font-size:13px;color:var(--muted);cursor:pointer}
@@ -724,6 +753,8 @@ padding:8px 16px;font:inherit;font-size:13px;color:var(--muted);cursor:pointer}
 <div class="eyebrow" id="eyebrow"></div><h1 id="title"></h1>
 <div class="tagline" id="tagline"></div>
 <div class="card"><div class="kpis" id="kpis"></div><div id="notes"></div></div>
+<h2>Сравнение с предыдущими вебинарами <span id="cmpnote"></span></h2>
+<div class="card" id="cmp"></div>
 <h2>Источники регистраций <span>без сотрудников</span></h2>
 <div class="card" id="src"></div>
 <h2>UTM-метки: откуда и когда пришли лиды <span>без сотрудников</span></h2>
@@ -809,6 +840,7 @@ function render(){
     </tbody><tfoot><tr><td>Итого</td><td>${n(d.ext_regs)}</td><td></td><td>100%</td></tr></tfoot></table>`;
 
   renderUtm();
+  renderCompare(d);
 
   let cum=0;
   $("weeks").innerHTML=d.weeks.length?`<table><thead><tr><th>Неделя</th>
@@ -822,6 +854,75 @@ function render(){
     <td>${n(d.attended_all)}</td><td>${n(d.no_show_all)}</td></tr></tfoot></table>`
     :'<div style="color:var(--muted);text-align:center;padding:20px 0">Нет данных</div>';
 }
+// Сравнение: вебинары той же серии, начиная с текущего и назад по датам
+function renderCompare(d){
+  const same=Object.values(DATA).filter(e=>e.series===d.series&&e.date&&d.date&&e.date<=d.date)
+    .sort((a,b)=>a.date.localeCompare(b.date));
+  const hist=same.slice(-7);                       // до 6 предыдущих + текущий
+  const prev=hist.filter(e=>e.code!==d.code);
+  $("cmpnote").textContent="одна серия · без сотрудников";
+  if(!d.date||!prev.length){
+    $("cmp").innerHTML='<div style="color:var(--muted)">Предыдущих вебинаров этой серии с датой пока нет — сравнивать не с чем.</div>';
+    return;}
+  const short=e=>{const[y,m,dd]=e.date.split("-");return`${dd}.${m}.${y.slice(2)}`};
+  const NS="http://www.w3.org/2000/svg";
+
+  // 1. Столбцы: регистрации и участники
+  const W=560,H=250,L=36,B=34,T=18,iw=W-L-10,ih=H-B-T;
+  const maxV=Math.max(...hist.map(e=>e.ext_regs),1);
+  const y=v=>T+ih-ih*v/maxV, gw=iw/hist.length, bw=Math.min(26,gw/2.6);
+  let bars=[0,.5,1].map(f=>{const yy=T+ih-ih*f;
+    return`<line class="grid" x1="${L}" x2="${W-10}" y1="${yy}" y2="${yy}"/>
+    <text x="${L-6}" y="${yy+4}" text-anchor="end">${n(Math.round(maxV*f))}</text>`}).join("");
+  hist.forEach((e,i)=>{
+    const cur=e.code===d.code,cx=L+gw*i+gw/2,o=cur?1:.5;
+    [[e.ext_regs,"var(--accent)",-bw-1],[e.ext_attended,"var(--accent2)",1]].forEach(([v,c,dx])=>{
+      bars+=`<rect x="${cx+dx}" y="${y(v)}" width="${bw}" height="${T+ih-y(v)}" rx="3" fill="${c}" opacity="${o}"><title>${e.name}: ${n(v)}</title></rect>
+      <text class="v" x="${cx+dx+bw/2}" y="${y(v)-4}" text-anchor="middle" opacity="${o}">${n(v)}</text>`;});
+    bars+=`<text x="${cx}" y="${H-16}" text-anchor="middle" ${cur?'class="v"':""}>${short(e)}</text>
+      <text x="${cx}" y="${H-3}" text-anchor="middle" ${cur?'class="v"':""}>${p(e.pct_attended)}</text>`;
+  });
+
+  // 2. Линии: накопленные регистрации за N дней до вебинара
+  const lines=hist.filter(e=>e.curve).slice(-4);  // текущий + до 3 предыдущих
+  const maxC=Math.max(...lines.map(e=>e.curve[e.curve.length-1]),1);
+  const N=lines[0]?lines[0].curve.length-1:60;
+  const X=i=>L+iw*i/N, Y=v=>T+ih-ih*v/maxC;
+  const COLORS=["#8a8a92","#c9a86a","#6fb3b8","#b58fc9"];
+  let lg=[0,.5,1].map(f=>{const yy=T+ih-ih*f;
+    return`<line class="grid" x1="${L}" x2="${W-10}" y1="${yy}" y2="${yy}"/>
+    <text x="${L-6}" y="${yy+4}" text-anchor="end">${n(Math.round(maxC*f))}</text>`}).join("");
+  [0,15,30,45,60].forEach(dd=>{lg+=`<text x="${X(N-dd)}" y="${H-12}" text-anchor="middle">${dd?"−"+dd+" дн":"вебинар"}</text>`});
+  let k=0;const legend=[];
+  lines.forEach(e=>{
+    const cur=e.code===d.code,col=cur?"var(--accent)":COLORS[k++%COLORS.length];
+    const pts=e.curve.map((v,i)=>`${X(i).toFixed(1)},${Y(v).toFixed(1)}`).join(" ");
+    lg+=`<polyline points="${pts}" fill="none" stroke="${col}" stroke-width="${cur?3:1.8}"
+      stroke-linejoin="round" opacity="${cur?1:.85}"><title>${e.name}</title></polyline>
+      <circle cx="${X(N)}" cy="${Y(e.curve[N])}" r="3.5" fill="${col}"/>`;
+    legend.push(`<span><i style="background:${col}"></i>${short(e)} — ${n(e.curve[N])}${cur?" (текущий)":""}</span>`);
+  });
+
+  // Таблица: чем текущий отличается от предыдущих
+  const delta=(a,b)=>{if(!b)return"·";const x=Math.round(100*(a-b)/b);
+    return`<span class="${x>=0?"up":"down"}">${x>=0?"+":""}${x}%</span>`};
+  const rows=[...prev].reverse().map(e=>`<tr><td>${e.name}</td><td>${n(e.ext_regs)}</td>
+    <td>${n(e.ext_attended)}</td><td>${p(e.pct_attended)}</td>
+    <td>${delta(d.ext_regs,e.ext_regs)}</td><td>${delta(d.ext_attended,e.ext_attended)}</td></tr>`).join("");
+
+  $("cmp").innerHTML=`<div class="cmp">
+    <div><h3>Регистрации и участники</h3>
+      <svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Регистрации и участники по вебинарам">${bars}</svg>
+      <div class="legend"><span><i style="background:var(--accent)"></i>Регистрации</span>
+      <span><i style="background:var(--accent2)"></i>Участники</span><span>под датой — доля участия</span></div></div>
+    <div><h3>Набор регистраций за дни до вебинара</h3>
+      <svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Накопленные регистрации за дни до вебинара">${lg}</svg>
+      <div class="legend">${legend.join("")}</div></div></div>
+    <table style="margin-top:22px"><thead><tr><th>Предыдущий вебинар</th><th>Регистраций</th>
+      <th>Участников</th><th>Доля участия</th><th>Регистрации сейчас к нему</th><th>Участники сейчас к нему</th></tr></thead>
+      <tbody>${rows}</tbody></table>`;
+}
+
 let utmMode="days",utmCat="";
 const esc=s=>String(s).replace(/[&<>"']/g,c=>`&#${c.charCodeAt(0)};`);
 const dmy=s=>s?s.split("-").reverse().join("."):"—";
