@@ -99,6 +99,12 @@ SOURCE_ORDER = [
 
 CURVE_DAYS = 60                    # сколько дней до вебинара на кривой набора
 
+# Откуда берём историю человека для «впервые / уже был». Человек —
+# основной контакт сделки. Конференция в историю не входит: считаем только
+# прошлые вебинары этих серий (ключи серий как в SERIES_NAMES).
+HISTORY_SERIES = ("ml", "e-comm")
+VISIT_KINDS = ("new", "registered", "attended", "unknown")
+
 PLAN_GROWTH = 1.30                 # план = факт прошлого вебинара + 30%
 
 # Серия вебинара. План считается внутри своей серии: ML от предыдущего ML,
@@ -384,6 +390,17 @@ def check_source(lead, code, source, utm):
             "" if empty else source, expected, *utm]
 
 
+def person_of(lead):
+    """id основного контакта сделки; по нему узнаём, что человек уже был.
+
+    Наружу не выводится: в отчёт попадают только счётчики.
+    """
+    contacts = (lead.get("_embedded") or {}).get("contacts") or []
+    main = next((c for c in contacts if c.get("is_main")),
+                contacts[0] if contacts else None)
+    return main.get("id") if main else None
+
+
 def collect():
     print(f"Загружаю сделки воронки {PIPELINE_ID}...")
     events = defaultdict(list)
@@ -391,7 +408,7 @@ def collect():
     total = no_event = 0
 
     for lead in paginate("leads",
-                         {"filter[pipeline_id]": PIPELINE_ID, "with": "tags"},
+                         {"filter[pipeline_id]": PIPELINE_ID, "with": "tags,contacts"},
                          key="leads"):
         total += 1
         fields = field_map(lead)
@@ -428,6 +445,7 @@ def collect():
             "source": source,
             "utm": utm,
             "staff": role == "staff" or STAFF_TAG in lead_tags(lead),
+            "person": person_of(lead),
             "week": week_monday(created),
             "created": created.date().isoformat(),
             "webinar_date": webinar_date,
@@ -515,6 +533,27 @@ def build(events, meta):
     report = {}
     prev_by_series = {}
 
+    # История людей: контакт -> [(дата вебинара, был ли на нём)], без сотрудников
+    history = defaultdict(list)
+    for code, leads in events.items():
+        if (not dates[code]
+                or series_of(code, meta.get(code)) not in HISTORY_SERIES):
+            continue
+        for l in leads:
+            if l["person"] and not l["staff"]:
+                history[l["person"]].append(
+                    (dates[code], l["role"] == "attended"))
+
+    def visit_kind(l, event_date):
+        """new — впервые; registered — регистрировался раньше, но не приходил;
+        attended — уже участвовал; unknown — нет даты вебинара или контакта."""
+        if not event_date or not l["person"]:
+            return "unknown"
+        past = [att for d, att in history.get(l["person"], ()) if d < event_date]
+        if not past:
+            return "new"
+        return "attended" if any(past) else "registered"
+
     for event_date, code in order:
         leads = events[code]
         m = meta.get(code, {})
@@ -568,9 +607,22 @@ def build(events, meta):
                 src[l["source"]] += 1
         names = list(SOURCE_ORDER)     # нулевые тоже показываем
         names += sorted(s for s in src if s not in SOURCE_ORDER)
+        by_src = defaultdict(lambda: dict.fromkeys(VISIT_KINDS, 0))
+        kind_tot = {k: [0, 0] for k in VISIT_KINDS}        # регистраций, участий
+        for l in leads:
+            if l["staff"]:
+                continue
+            k = visit_kind(l, event_date)
+            by_src[l["source"]][k] += 1
+            kind_tot[k][0] += 1
+            kind_tot[k][1] += l["role"] == "attended"
         sources = [{"name": s, "count": src.get(s, 0),
-                    "pct": pct(src.get(s, 0), ext_regs)}
+                    "pct": pct(src.get(s, 0), ext_regs), **by_src[s]}
                    for s in names]
+        visits_by_kind = {k: {"regs": kind_tot[k][0],
+                              "attended": kind_tot[k][1],
+                              "rate": pct(kind_tot[k][1], kind_tot[k][0])}
+                          for k in VISIT_KINDS}
 
         # Кривая набора: сколько внешних регистраций было накоплено
         # за N дней до вебинара (N = CURVE_DAYS … 0), для сравнения вебинаров.
@@ -651,6 +703,7 @@ def build(events, meta):
             "pct_plan_att": pct(ext_attended, plan_att),
             "weeks": week_rows,
             "sources": sources,
+            "returning": visits_by_kind,
             "utm": utm_rows,
             "curve": curve,
         }
@@ -706,6 +759,7 @@ h2 span{font-size:12px;letter-spacing:.1em;text-transform:uppercase;
 color:var(--muted);margin-left:10px}
 .card{background:var(--card);border:1px solid var(--line);border-radius:20px;padding:24px 26px}
 .kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(158px,1fr));gap:12px}
+small{color:var(--muted);font-size:11px;margin-left:4px}
 .kpi{background:var(--card2);border-radius:16px;padding:16px 18px}
 .kpi b{display:block;font-size:28px;font-weight:500;letter-spacing:-.035em;
 font-variant-numeric:tabular-nums}
@@ -832,12 +886,26 @@ function render(){
   $("notes").innerHTML=`<div class="note${d.site_visitors?"":" warn"}">${notes.join(" ")}</div>`;
 
   const max=Math.max(...d.sources.map(s=>s.count),1);
-  $("src").innerHTML=`<table><thead><tr><th>Источник</th><th>Регистраций</th>
-    <th style="width:150px"></th><th>Доля</th></tr></thead><tbody>
+  const R=d.returning, known=R.new.regs+R.registered.regs+R.attended.regs>0;
+  const cell=(v,tot)=>v?`${n(v)} <small>${Math.round(100*v/tot)}%</small>`:"·";
+  const card=(label,k)=>`<div class="kpi"><b>${n(R[k].regs)}</b>
+    <em>${known?p(Math.round(1000*R[k].regs/(d.ext_regs||1))/10)+" · участие "+p(R[k].rate):""}</em><span>${label}</span></div>`;
+  $("src").innerHTML=(known?`<div class="kpis" style="margin-bottom:22px">
+    ${card("Впервые","new")}${card("Регистрировались раньше, не приходили","registered")}
+    ${card("Уже участвовали раньше","attended")}</div>`:"")+
+    `<table><thead><tr><th>Источник</th><th>Регистраций</th>
+    <th style="width:150px"></th><th>Доля</th>
+    ${known?"<th>Впервые</th><th>Регистр. раньше</th><th>Участвовали раньше</th>":""}</tr></thead><tbody>
     ${d.sources.map(s=>`<tr><td>${s.name}</td><td>${n(s.count)}</td>
       <td><div class="track"><i style="width:${Math.round(100*s.count/max)}%"></i></div></td>
-      <td>${p(s.pct)}</td></tr>`).join("")}
-    </tbody><tfoot><tr><td>Итого</td><td>${n(d.ext_regs)}</td><td></td><td>100%</td></tr></tfoot></table>`;
+      <td>${p(s.pct)}</td>
+      ${known?`<td>${cell(s.new,s.count)}</td><td>${cell(s.registered,s.count)}</td><td>${cell(s.attended,s.count)}</td>`:""}</tr>`).join("")}
+    </tbody><tfoot><tr><td>Итого</td><td>${n(d.ext_regs)}</td><td></td><td>100%</td>
+    ${known?`<td>${cell(R.new.regs,d.ext_regs)}</td><td>${cell(R.registered.regs,d.ext_regs)}</td><td>${cell(R.attended.regs,d.ext_regs)}</td>`:""}</tr></tfoot></table>
+    <div class="note" style="margin-top:14px">${known?
+      `«Уже участвовали» — человек был отмечен «Участие» хотя бы на одном более раннем вебинаре «Изменения медиаландшафта» или «Медиаландшафта E-commerce». Человек определяется по контакту в amoCRM.`
+      +(R.unknown.regs?` Не удалось определить (нет контакта в сделке): ${n(R.unknown.regs)}.`:"")
+      :"Для вебинара нет даты или контактов в сделках — «впервые / уже был» не посчитать."}</div>`;
 
   renderUtm();
   renderCompare(d);
