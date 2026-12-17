@@ -891,11 +891,11 @@ function render(){
   const card=(label,k)=>`<div class="kpi"><b>${n(R[k].regs)}</b>
     <em>${known?p(Math.round(1000*R[k].regs/(d.ext_regs||1))/10)+" · участие "+p(R[k].rate):""}</em><span>${label}</span></div>`;
   $("src").innerHTML=(known?`<div class="kpis" style="margin-bottom:22px">
-    ${card("Впервые","new")}${card("Регистрировались раньше, не приходили","registered")}
+    ${card("Впервые","new")}${card("Регистрировались раньше, но ни разу не пришли","registered")}
     ${card("Уже участвовали раньше","attended")}</div>`:"")+
     `<table><thead><tr><th>Источник</th><th>Регистраций</th>
     <th style="width:150px"></th><th>Доля</th>
-    ${known?"<th>Впервые</th><th>Регистр. раньше</th><th>Участвовали раньше</th>":""}</tr></thead><tbody>
+    ${known?"<th>Впервые</th><th>Были в базе, не приходили</th><th>Уже участвовали</th>":""}</tr></thead><tbody>
     ${d.sources.map(s=>`<tr><td>${s.name}</td><td>${n(s.count)}</td>
       <td><div class="track"><i style="width:${Math.round(100*s.count/max)}%"></i></div></td>
       <td>${p(s.pct)}</td>
