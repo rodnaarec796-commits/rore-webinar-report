@@ -887,25 +887,33 @@ function render(){
 
   const max=Math.max(...d.sources.map(s=>s.count),1);
   const R=d.returning, known=R.new.regs+R.registered.regs+R.attended.regs>0;
+  // 2 = 3 + 4: регистрировались ранее — это те, кто участвовал, и те, кто нет
+  const G={new:R.new,
+    prev:{regs:R.registered.regs+R.attended.regs,
+          attended:R.registered.attended+R.attended.attended},
+    att:R.attended, no:R.registered};
+  G.prev.rate=G.prev.regs?Math.round(1000*G.prev.attended/G.prev.regs)/10:null;
   const cell=(v,tot)=>v?`${n(v)} <small>${Math.round(100*v/tot)}%</small>`:"·";
-  const card=(label,k)=>`<div class="kpi"><b>${n(R[k].regs)}</b>
-    <em>${known?p(Math.round(1000*R[k].regs/(d.ext_regs||1))/10)+" · участие "+p(R[k].rate):""}</em><span>${label}</span></div>`;
+  const card=(label,g)=>`<div class="kpi"><b>${n(g.regs)}</b>
+    <em>${p(Math.round(1000*g.regs/(d.ext_regs||1))/10)} · явка ${p(g.rate)}</em><span>${label}</span></div>`;
   $("src").innerHTML=(known?`<div class="kpis" style="margin-bottom:22px">
-    ${card("Впервые","new")}${card("Регистрировались раньше, но ни разу не пришли","registered")}
-    ${card("Уже участвовали раньше","attended")}</div>`:"")+
+    ${card("1. Зарегистрировались впервые",G.new)}
+    ${card("2. Регистрировались ранее (3 + 4)",G.prev)}
+    ${card("3. Регистрировались и участвовали ранее",G.att)}
+    ${card("4. Регистрировались, но не участвовали ранее",G.no)}</div>`:"")+
     `<table><thead><tr><th>Источник</th><th>Регистраций</th>
     <th style="width:150px"></th><th>Доля</th>
-    ${known?"<th>Впервые</th><th>Были в базе, не приходили</th><th>Уже участвовали</th>":""}</tr></thead><tbody>
+    ${known?"<th>1. Впервые</th><th>2. Регистрировались ранее</th><th>3. …и участвовали</th><th>4. …но не участвовали</th>":""}</tr></thead><tbody>
     ${d.sources.map(s=>`<tr><td>${s.name}</td><td>${n(s.count)}</td>
       <td><div class="track"><i style="width:${Math.round(100*s.count/max)}%"></i></div></td>
       <td>${p(s.pct)}</td>
-      ${known?`<td>${cell(s.new,s.count)}</td><td>${cell(s.registered,s.count)}</td><td>${cell(s.attended,s.count)}</td>`:""}</tr>`).join("")}
+      ${known?`<td>${cell(s.new,s.count)}</td><td>${cell(s.registered+s.attended,s.count)}</td><td>${cell(s.attended,s.count)}</td><td>${cell(s.registered,s.count)}</td>`:""}</tr>`).join("")}
     </tbody><tfoot><tr><td>Итого</td><td>${n(d.ext_regs)}</td><td></td><td>100%</td>
-    ${known?`<td>${cell(R.new.regs,d.ext_regs)}</td><td>${cell(R.registered.regs,d.ext_regs)}</td><td>${cell(R.attended.regs,d.ext_regs)}</td>`:""}</tr></tfoot></table>
+    ${known?`<td>${cell(G.new.regs,d.ext_regs)}</td><td>${cell(G.prev.regs,d.ext_regs)}</td><td>${cell(G.att.regs,d.ext_regs)}</td><td>${cell(G.no.regs,d.ext_regs)}</td>`:""}</tr></tfoot></table>
     <div class="note" style="margin-top:14px">${known?
-      `«Уже участвовали» — человек был отмечен «Участие» хотя бы на одном более раннем вебинаре «Изменения медиаландшафта» или «Медиаландшафта E-commerce». Человек определяется по контакту в amoCRM.`
+      `Группы 1 и 2 вместе — все регистрации, кроме сделок без контакта (см. ниже), а 2 = 3 + 4. «Явка» — доля пришедших на этот вебинар внутри группы. «Участвовали ранее» — человек был отмечен «Участие» хотя бы на одном более раннем вебинаре «Изменения медиаландшафта» или «Медиаландшафта E-commerce»; «не участвовали» — регистрировался, но ни разу не пришёл. Человек определяется по контакту в amoCRM.`
       +(R.unknown.regs?` Не удалось определить (нет контакта в сделке): ${n(R.unknown.regs)}.`:"")
-      :"Для вебинара нет даты или контактов в сделках — «впервые / уже был» не посчитать."}</div>`;
+      :"Для вебинара нет даты или контактов в сделках — «впервые / ранее» не посчитать."}</div>`;
 
   renderUtm();
   renderCompare(d);
